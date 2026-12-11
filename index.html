@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Menu</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <h1 id="rname"></h1>
+  <div class="muted" id="tableInfo"></div>
+  <div id="status" class="msg" hidden></div>
+  <div id="menu"></div>
+</div>
+
+<div class="bar" id="cartBar" hidden>
+  <div><div id="cartCount" class="muted"></div><strong id="cartTotal"></strong></div>
+  <button class="primary" id="openCart">Order dekho</button>
+</div>
+
+<dialog id="cartDialog">
+  <h2 style="margin-top:0">Tumhara order</h2>
+  <div id="cartLines"></div>
+  <p><textarea id="note" rows="2" maxlength="200" placeholder="Koi note? (jaise: kam mirch)"></textarea></p>
+  <div class="row" style="border:0"><strong>Total</strong><strong id="dlgTotal"></strong></div>
+  <div class="grid2">
+    <button id="closeCart">Wapas</button>
+    <button class="primary" id="placeOrder">Order bhejo</button>
+  </div>
+  <div id="dlgMsg" class="msg" hidden></div>
+</dialog>
+
+<script type="module">
+import { db, RESTAURANT_NAME } from "./firebase-config.js";
+import { collection, onSnapshot, addDoc, serverTimestamp, query, orderBy }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+const $ = (id) => document.getElementById(id);
+const money = (n) => "₹" + Number(n).toLocaleString("en-IN");
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+const table = (new URLSearchParams(location.search).get("table") || "").slice(0, 10);
+document.title = RESTAURANT_NAME + " - Menu";
+$("rname").textContent = RESTAURANT_NAME;
+$("tableInfo").textContent = table ? "Table " + table : "Table number nahi mila. QR dobara scan karo.";
+
+let items = [];
+const cart = new Map(); // id -> { name, price, qty }
+
+function showStatus(text) {
+  $("status").textContent = text;
+  $("status").hidden = !text;
+}
+
+onSnapshot(
+  query(collection(db, "menu"), orderBy("category")),
+  (snap) => {
+    items = snap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((i) => i.available !== false);
+    showStatus(items.length ? "" : "Menu abhi khali hai.");
+    renderMenu();
+  },
+  () => showStatus("Menu load nahi hua. Internet check karo aur page refresh karo.")
+);
+
+function setQty(item, qty) {
+  if (qty <= 0) cart.delete(item.id);
+  else cart.set(item.id, { name: item.name, price: Number(item.price), qty });
+  renderMenu();
+  renderBar();
+}
+
+function renderMenu() {
+  const root = $("menu");
+  root.replaceChildren();
+  let current = null;
+  for (const item of items) {
+    if (item.category !== current) {
+      current = item.category;
+      root.append(el("h2", "", current || "Menu"));
+    }
+    const row = el("div", "row");
+    const left = el("div");
+    left.append(el("div", "name", item.name), el("div", "muted", money(item.price)));
+    const right = el("div");
+    const qty = cart.get(item.id)?.qty || 0;
+    if (qty === 0) {
+      const add = el("button", "primary", "Add");
+      add.onclick = () => setQty(item, 1);
+      right.append(add);
+    } else {
+      right.className = "stepper";
+      const minus = el("button", "", "−");
+      const plus = el("button", "", "+");
+      minus.onclick = () => setQty(item, qty - 1);
+      plus.onclick = () => setQty(item, qty + 1);
+      right.append(minus, el("strong", "", String(qty)), plus);
+    }
+    row.append(left, right);
+    root.append(row);
+  }
+}
+
+function totals() {
+  let count = 0, total = 0;
+  for (const l of cart.values()) { count += l.qty; total += l.qty * l.price; }
+  return { count, total };
+}
+
+function renderBar() {
+  const { count, total } = totals();
+  $("cartBar").hidden = count === 0;
+  $("cartCount").textContent = count + " item";
+  $("cartTotal").textContent = money(total);
+}
+
+function renderCartDialog() {
+  const box = $("cartLines");
+  box.replaceChildren();
+  for (const [id, l] of cart) {
+    const row = el("div", "row");
+    const left = el("div");
+    left.append(el("div", "name", l.name), el("div", "muted", money(l.price) + " x " + l.qty));
+    const right = el("div", "stepper");
+    const minus = el("button", "", "−");
+    const plus = el("button", "", "+");
+    minus.onclick = () => { setQty({ id, ...l }, l.qty - 1); afterCartChange(); };
+    plus.onclick = () => { setQty({ id, ...l }, l.qty + 1); afterCartChange(); };
+    right.append(minus, el("strong", "", String(l.qty)), plus);
+    row.append(left, right);
+    box.append(row);
+  }
+  $("dlgTotal").textContent = money(totals().total);
+}
+
+function afterCartChange() {
+  if (cart.size === 0) $("cartDialog").close();
+  else renderCartDialog();
+}
+
+$("openCart").onclick = () => { $("dlgMsg").hidden = true; renderCartDialog(); $("cartDialog").showModal(); };
+$("closeCart").onclick = () => $("cartDialog").close();
+
+$("placeOrder").onclick = async () => {
+  if (!table) { dlgMsg("Table number nahi mila. QR dobara scan karo."); return; }
+  const lines = [...cart.values()];
+  if (!lines.length) return;
+  const btn = $("placeOrder");
+  btn.disabled = true;
+  try {
+    await addDoc(collection(db, "orders"), {
+      table,
+      items: lines.map((l) => ({ name: l.name, price: l.price, qty: l.qty })),
+      total: totals().total,
+      note: $("note").value.slice(0, 200),
+      status: "new",
+      createdAt: serverTimestamp(),
+    });
+    cart.clear();
+    $("note").value = "";
+    $("cartDialog").close();
+    renderMenu();
+    renderBar();
+    showStatus("Order bhej diya! Thodi der mein aapke table pe aa jayega.");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  } catch (e) {
+    dlgMsg("Order nahi gaya. Internet check karke dobara try karo.");
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+function dlgMsg(text) {
+  $("dlgMsg").textContent = text;
+  $("dlgMsg").hidden = false;
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Owner dashboard</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.3/build/qrcode.min.js"></script>
+</head>
+<body>
+<div class="wrap">
+  <h1>Owner dashboard</h1>
+
+  <section id="loginBox" class="card">
+    <p><input id="email" type="email" placeholder="Owner email" autocomplete="username"></p>
+    <p><input id="password" type="password" placeholder="Password" autocomplete="current-password"></p>
+    <button class="primary" id="loginBtn">Login</button>
+    <div id="loginMsg" class="msg" hidden></div>
+  </section>
+
+  <section id="app" hidden>
+    <div class="tabs" role="tablist">
+      <button data-tab="orders" aria-pressed="true">Orders</button>
+      <button data-tab="menu" aria-pressed="false">Menu</button>
+      <button data-tab="qr" aria-pressed="false">QR codes</button>
+      <button id="logoutBtn">Logout</button>
+    </div>
+
+    <div id="tab-orders">
+      <div class="card">
+        <button id="enableAlerts">Alert on karo (awaaz + notification)</button>
+        <div class="muted" id="alertInfo" style="margin-top:8px">Ye tab khula rakho, tabhi naye order ka alert aayega.</div>
+      </div>
+      <h2>Chal rahe order</h2>
+      <div id="active"></div>
+      <h2>Ho chuke</h2>
+      <div id="finished"></div>
+    </div>
+
+    <div id="tab-menu" hidden>
+      <div class="card">
+        <p><input id="mName" placeholder="Item ka naam (jaise Paneer Tikka)"></p>
+        <div class="grid2">
+          <input id="mPrice" type="number" min="0" step="1" placeholder="Price ₹">
+          <input id="mCat" list="cats" placeholder="Category (jaise Starters)">
+        </div>
+        <datalist id="cats"></datalist>
+        <p><button class="primary" id="addItem">Item add karo</button></p>
+        <div id="menuMsg" class="msg" hidden></div>
+      </div>
+      <div id="menuList"></div>
+    </div>
+
+    <div id="tab-qr" hidden>
+      <div class="card">
+        <p class="muted">Kitne table hain? Har table ka alag QR banega, print karke chipka do.</p>
+        <div class="grid2">
+          <input id="tableCount" type="number" min="1" max="100" value="10">
+          <button class="primary" id="makeQr">QR banao</button>
+        </div>
+        <p><button id="printQr">Print karo</button></p>
+      </div>
+      <div id="qrOut" class="qrgrid"></div>
+    </div>
+  </section>
+</div>
+
+<script type="module">
+import { db, auth, RESTAURANT_NAME } from "./firebase-config.js";
+import { signInWithEmailAndPassword, signOut, onAuthStateChanged }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { collection, onSnapshot, addDoc, updateDoc, deleteDoc, doc, query, orderBy, limit, serverTimestamp }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+const $ = (id) => document.getElementById(id);
+const money = (n) => "₹" + Number(n).toLocaleString("en-IN");
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function say(id, text) { $(id).textContent = text; $(id).hidden = !text; }
+
+// ---------- login ----------
+$("loginBtn").onclick = async () => {
+  say("loginMsg", "");
+  try {
+    await signInWithEmailAndPassword(auth, $("email").value.trim(), $("password").value);
+  } catch (e) {
+    say("loginMsg", "Login nahi hua. Email ya password galat hai.");
+  }
+};
+$("logoutBtn").onclick = () => signOut(auth);
+
+let unsubOrders = null, unsubMenu = null;
+onAuthStateChanged(auth, (user) => {
+  $("loginBox").hidden = !!user;
+  $("app").hidden = !user;
+  if (user) { startOrders(); startMenu(); }
+  else { unsubOrders?.(); unsubMenu?.(); unsubOrders = unsubMenu = null; }
+});
+
+// ---------- tabs ----------
+document.querySelectorAll("[data-tab]").forEach((b) => {
+  b.onclick = () => {
+    document.querySelectorAll("[data-tab]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+    for (const t of ["orders", "menu", "qr"]) $("tab-" + t).hidden = t !== b.dataset.tab;
+  };
+});
+
+// ---------- alerts ----------
+let audioCtx = null;
+$("enableAlerts").onclick = async () => {
+  try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); await audioCtx.resume(); } catch {}
+  let perm = "nahi mili";
+  if ("Notification" in window) perm = await Notification.requestPermission();
+  beep();
+  $("alertInfo").textContent = "Awaaz on hai. Notification permission: " + perm + ". Tab khula rakho.";
+};
+function beep() {
+  if (!audioCtx) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.connect(g); g.connect(audioCtx.destination);
+  o.frequency.value = 880; g.gain.value = 0.25;
+  o.start(); o.stop(audioCtx.currentTime + 0.5);
+}
+function notifyNew(order) {
+  beep();
+  if ("Notification" in window && Notification.permission === "granted") {
+    new Notification("Naya order - Table " + order.table, { body: order.items.map((i) => i.qty + " x " + i.name).join(", ") });
+  }
+}
+
+// ---------- orders ----------
+function startOrders() {
+  let first = true;
+  unsubOrders = onSnapshot(
+    query(collection(db, "orders"), orderBy("createdAt", "desc"), limit(80)),
+    (snap) => {
+      if (!first) {
+        snap.docChanges().forEach((c) => { if (c.type === "added" && c.doc.data().status === "new") notifyNew(c.doc.data()); });
+      }
+      first = false;
+      renderOrders(snap.docs);
+    },
+    () => { $("active").textContent = "Orders load nahi hue. Rules ya login check karo."; }
+  );
+}
+
+function renderOrders(docs) {
+  $("active").replaceChildren();
+  $("finished").replaceChildren();
+  let activeCount = 0;
+  for (const d of docs) {
+    const o = d.data();
+    const card = el("div", "card" + (o.status === "done" ? " done" : ""));
+    const head = el("div", "row");
+    head.style.borderBottom = "0";
+    const when = o.createdAt?.toDate ? o.createdAt.toDate().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }) : "";
+    head.append(el("strong", "", "Table " + o.table + (when ? "  ·  " + when : "")), el("span", "badge " + o.status, o.status));
+    card.append(head);
+    for (const i of o.items || []) card.append(el("div", "", i.qty + " x " + i.name));
+    if (o.note) card.append(el("div", "muted", "Note: " + o.note));
+    card.append(el("div", "name", "Total " + money(o.total)));
+    if (o.status !== "done") {
+      const btn = el("button", "primary", o.status === "new" ? "Bana rahe hain" : "Ho gaya");
+      btn.style.marginTop = "8px";
+      btn.onclick = () => updateDoc(doc(db, "orders", d.id), { status: o.status === "new" ? "preparing" : "done" });
+      card.append(btn);
+      $("active").append(card);
+      activeCount++;
+    } else {
+      $("finished").append(card);
+    }
+  }
+  if (!activeCount) $("active").append(el("p", "muted", "Abhi koi order nahi."));
+}
+
+// ---------- menu ----------
+function startMenu() {
+  unsubMenu = onSnapshot(query(collection(db, "menu"), orderBy("category")), (snap) => {
+    const list = $("menuList");
+    list.replaceChildren();
+    const cats = new Set();
+    for (const d of snap.docs) {
+      const m = d.data();
+      cats.add(m.category);
+      const row = el("div", "row");
+      const left = el("div");
+      left.append(el("div", "name", m.name), el("div", "muted", m.category));
+      const right = el("div", "stepper");
+      const price = el("input");
+      price.type = "number"; price.value = m.price; price.style.width = "80px";
+      price.onchange = () => updateDoc(doc(db, "menu", d.id), { price: Number(price.value) });
+      const avail = el("input");
+      avail.type = "checkbox"; avail.checked = m.available !== false; avail.style.width = "auto";
+      avail.title = "Available";
+      avail.onchange = () => updateDoc(doc(db, "menu", d.id), { available: avail.checked });
+      const del = el("button", "danger", "Delete");
+      del.onclick = () => { if (confirm(m.name + " delete karna hai?")) deleteDoc(doc(db, "menu", d.id)); };
+      right.append(price, avail, del);
+      row.append(left, right);
+      list.append(row);
+    }
+    $("cats").replaceChildren(...[...cats].map((c) => { const o = el("option"); o.value = c; return o; }));
+  });
+}
+
+$("addItem").onclick = async () => {
+  const name = $("mName").value.trim(), category = $("mCat").value.trim(), price = Number($("mPrice").value);
+  if (!name || !category || !(price >= 0) || $("mPrice").value === "") { say("menuMsg", "Naam, price aur category teeno bharo."); return; }
+  try {
+    await addDoc(collection(db, "menu"), { name, category, price, available: true, createdAt: serverTimestamp() });
+    $("mName").value = ""; $("mPrice").value = "";
+    say("menuMsg", "");
+  } catch {
+    say("menuMsg", "Add nahi hua. Login ya rules check karo.");
+  }
+};
+
+// ---------- QR codes ----------
+$("makeQr").onclick = () => {
+  const n = Math.min(100, Math.max(1, Number($("tableCount").value) || 1));
+  const base = new URL("index.html", location.href).href;
+  const out = $("qrOut");
+  out.replaceChildren();
+  for (let t = 1; t <= n; t++) {
+    const cell = el("div", "qrcell");
+    const canvas = document.createElement("canvas");
+    QRCode.toCanvas(canvas, base + "?table=" + t, { width: 180, margin: 1 });
+    cell.append(canvas, el("strong", "", RESTAURANT_NAME), el("div", "", "Table " + t), el("div", "", "Scan karo, menu dekho"));
+    out.append(cell);
+  }
+};
+$("printQr").onclick = () => window.print();
+</script>
+</body>
+</html>

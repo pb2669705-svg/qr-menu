@@ -1,0 +1,27 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Apna owner email yahan likho (wahi jo Firebase Authentication mein banaya hai)
+    function isOwner() {
+      return request.auth != null && request.auth.token.email == "owner@example.com";
+    }
+
+    // Menu: sab dekh sakte hain, sirf owner badal sakta hai
+    match /menu/{id} {
+      allow read: if true;
+      allow write: if isOwner();
+    }
+
+    // Orders: koi bhi naya order bhej sakta hai, sirf owner dekh/badal sakta hai
+    match /orders/{id} {
+      allow create: if request.resource.data.keys().hasAll(['table', 'items', 'total', 'status'])
+                    && request.resource.data.status == 'new'
+                    && request.resource.data.items.size() > 0
+                    && request.resource.data.items.size() <= 50
+                    && request.resource.data.table is string
+                    && request.resource.data.table.size() <= 10;
+      allow read, update, delete: if isOwner();
+    }
+  }
+}
